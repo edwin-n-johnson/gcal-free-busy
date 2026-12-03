@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """
 Search your Google Calendar for events whose title matches a given string,
-show each event's Busy/Free status, and optionally change it.
+then step through each match and apply a command to it, asking you first:
+
+  free-busy        show the event's Busy/Free flag and offer to flip it
+  move             offer to move the event to a different calendar
+  color            offer to change the event's color (e.g. Blueberry, Flamingo)
+  list-calendars   just list the calendars you can see (takes no title)
 
 Setup:
   1. pip install google-api-python-client google-auth-httplib2 google-auth-oauthlib
@@ -9,18 +14,23 @@ Setup:
      client ID of type "Desktop app", and save it as credentials.json next to
      this script.
   3. Run the script. The first run opens a browser to authorize access and
-     saves token.json. The script needs permission to edit events (to change
-     Busy/Free); if an older read-only token.json exists, it is replaced and
-     you will be asked to authorize again.
+     saves token.json. The script needs permission to edit events; if an
+     older read-only token.json exists, it is replaced and you will be asked
+     to authorize again.
 
-Usage:
-  python find_events.py "Team Standup"
-  python find_events.py "standup" --exact
-  python find_events.py "dentist" --days-back 30 --days-ahead 90   # include past events
-  python find_events.py "review" --calendar work@example.com
-  python find_events.py "standup" --all-calendars
-  python find_events.py "standup" --debug          # verbose diagnostics (stderr)
-  python find_events.py --list-calendars           # show calendars you can see
+Usage:  python find_events.py COMMAND TITLE [options]
+
+  python find_events.py free-busy "Team Standup"
+  python find_events.py free-busy "standup" --exact
+  python find_events.py move "standup" --to "Work"
+  python find_events.py move "standup"              # pick the destination from a list
+  python find_events.py color "standup" --color Blueberry
+  python find_events.py color "standup" --color default   # back to the calendar's color
+  python find_events.py free-busy "dentist" --days-back 30 --days-ahead 90
+  python find_events.py free-busy "review" --calendar work@example.com
+  python find_events.py free-busy "standup" --all-calendars
+  python find_events.py free-busy "standup" --debug   # verbose diagnostics (stderr)
+  python find_events.py list-calendars                # no title needed
 """
 
 import argparse
@@ -36,9 +46,26 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-# Full calendar scope: lets us list calendars (for --list-calendars /
+# Full calendar scope: lets us list calendars (for list-calendars /
 # --all-calendars) AND edit events (to change Busy/Free).
 SCOPES = ["https://www.googleapis.com/auth/calendar"]
+
+# Google Calendar's named event colors (the API only exposes these as colorId 1-11).
+EVENT_COLORS = {
+    "Lavender": "1",
+    "Sage": "2",
+    "Grape": "3",
+    "Flamingo": "4",
+    "Banana": "5",
+    "Tangerine": "6",
+    "Peacock": "7",
+    "Graphite": "8",
+    "Blueberry": "9",
+    "Basil": "10",
+    "Tomato": "11",
+}
+COLOR_NAMES_BY_ID = {v: k for k, v in EVENT_COLORS.items()}
+DEFAULT_COLOR_LABEL = "Calendar default"
 CREDENTIALS_FILE = "credentials.json"
 TOKEN_FILE = "token.json"
 
@@ -97,7 +124,7 @@ def get_service():
 
 
 def list_calendars(service):
-    """Return every calendar the account can see (including hidden/unselected)."""
+    """Return every calendar the account can see (including hidden/unselected), sorted by name."""
     calendars, page_token = [], None
     while True:
         resp = service.calendarList().list(
@@ -106,6 +133,8 @@ def list_calendars(service):
         calendars.extend(resp.get("items", []))
         page_token = resp.get("nextPageToken")
         if not page_token:
+            # Alphabetical (case-insensitive) by name, so every listing is sorted.
+            calendars.sort(key=lambda c: c.get("summary", c["id"]).casefold())
             return calendars
 
 
@@ -171,7 +200,7 @@ def diagnose(events, needle, title, calendar_label):
     if not events:
         dbg("No events at all in this window. Check: the calendar ID, the date "
             "range (--days-back/--days-ahead), and that events aren't on a "
-            "different calendar (try --all-calendars or --list-calendars).")
+            "different calendar (try --all-calendars or the list-calendars command).")
         return
 
     starts = sorted(event_start(e) for e in events)
@@ -210,6 +239,25 @@ def busy_label(event):
     return "Free" if event.get("transparency") == "transparent" else "Busy"
 
 
+def color_label(event):
+    """Human-readable name of the event's color."""
+    color_id = event.get("colorId")
+    if not color_id:
+        return DEFAULT_COLOR_LABEL
+    return COLOR_NAMES_BY_ID.get(color_id, f"Unknown (colorId {color_id})")
+
+
+def resolve_color(name):
+    """Map a user-supplied color name to (display_name, colorId or None)."""
+    wanted = name.strip().casefold()
+    if wanted == "default":
+        return DEFAULT_COLOR_LABEL, None
+    for display, color_id in EVENT_COLORS.items():
+        if display.casefold() == wanted:
+            return display, color_id
+    return None
+
+
 def set_busy_free(service, calendar_id, event, new_label):
     """Patch the event's transparency and return the updated event."""
     new_value = "transparent" if new_label == "Free" else "opaque"
@@ -221,8 +269,107 @@ def set_busy_free(service, calendar_id, event, new_label):
     ).execute()
 
 
-def review_events(service, results, show_calendar):
-    """Show each event with its Busy/Free flag and offer to change it."""
+def cmd_free_busy(service, event, cal_id, label, ctx):
+    """Command: flip Busy/Free. Returns (prompt, apply_fn) or (None, skip_reason)."""
+    current = busy_label(event)
+    other = "Free" if current == "Busy" else "Busy"
+
+    def apply():
+        updated = set_busy_free(service, cal_id, event, other)
+        return f"Updated: now {busy_label(updated)}"
+
+    return f"Currently {current}. Change to {other}?", apply
+
+
+def cmd_move(service, event, cal_id, label, ctx):
+    """Command: move the event to the chosen destination calendar."""
+    dest = ctx["destination"]
+    if cal_id == dest["id"]:
+        return None, f"already on '{dest['summary']}'"
+    event_type = event.get("eventType", "default")
+    if event_type != "default":
+        return None, f"'{event_type}' events can't be moved between calendars"
+
+    notes = []
+    if event.get("recurringEventId"):
+        notes.append("recurring instance")
+    if event.get("organizer") and not event["organizer"].get("self"):
+        notes.append("you're not the organizer; this may fail")
+    note_str = f" ({'; '.join(notes)})" if notes else ""
+
+    def apply():
+        dbg(f"Moving event {event['id']} from {cal_id!r} to {dest['id']!r}")
+        service.events().move(
+            calendarId=cal_id, eventId=event["id"], destination=dest["id"]
+        ).execute()
+        return f"Moved to '{dest['summary']}'"
+
+    return f"Move from '{label}' to '{dest['summary']}'?{note_str}", apply
+
+
+def cmd_color(service, event, cal_id, label, ctx):
+    """Command: change the event's color to the chosen named color."""
+    target_name, target_id = ctx["color"]
+    if (event.get("colorId") or None) == target_id:
+        return None, f"already {target_name}"
+
+    def apply():
+        dbg(f"Patching event {event['id']} on {cal_id!r}: colorId={target_id}")
+        # colorId=None sends JSON null, which clears the color back to default.
+        updated = service.events().patch(
+            calendarId=cal_id, eventId=event["id"], body={"colorId": target_id}
+        ).execute()
+        return f"Updated: now {color_label(updated)}"
+
+    return f"Currently {color_label(event)}. Change to {target_name}?", apply
+
+
+COMMANDS = {"free-busy": cmd_free_busy, "move": cmd_move, "color": cmd_color}
+
+
+def choose_destination(calendars, to_arg):
+    """Resolve the destination calendar from --to, or ask the user to pick one."""
+    writable = [c for c in calendars if c.get("accessRole") in ("owner", "writer")]
+    if not writable:
+        sys.exit("No writable calendars found to move events to.")
+
+    if to_arg:
+        wanted = to_arg.casefold()
+        found = [c for c in writable if c["id"].casefold() == wanted]
+        if not found:
+            found = [c for c in writable if c.get("summary", "").casefold() == wanted]
+        if not found:
+            found = [c for c in writable
+                     if wanted in c.get("summary", "").casefold()
+                     or wanted in c["id"].casefold()]
+        if len(found) == 1:
+            return {"id": found[0]["id"], "summary": found[0].get("summary", found[0]["id"])}
+        reason = "matches more than one calendar" if found else "matches no writable calendar"
+        print(f"--to {to_arg!r} {reason}.", file=sys.stderr)
+        print_calendars(found or writable, file=sys.stderr)
+        sys.exit(1)
+
+    if not sys.stdin.isatty():
+        sys.exit("Specify a destination with --to when input is not interactive.")
+
+    print("Move matching events to which calendar?")
+    for i, c in enumerate(writable, 1):
+        print(f"  {i}. {c.get('summary', c['id'])}  ({c['id']})")
+    while True:
+        try:
+            choice = input("Enter a number (or q to cancel): ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            sys.exit("\nCancelled.")
+        if choice == "q":
+            sys.exit("Cancelled.")
+        if choice.isdigit() and 1 <= int(choice) <= len(writable):
+            c = writable[int(choice) - 1]
+            return {"id": c["id"], "summary": c.get("summary", c["id"])}
+        print("Invalid choice.")
+
+
+def review_events(service, results, show_calendar, command, ctx):
+    """Step through every matching event, asking before applying the command."""
     interactive = sys.stdin.isatty()
     if not interactive:
         print("(stdin is not interactive; showing events without prompting.)\n")
@@ -232,24 +379,23 @@ def review_events(service, results, show_calendar):
         print(format_event(event, label if show_calendar else None))
 
         if interactive:
-            current = busy_label(event)
-            other = "Free" if current == "Busy" else "Busy"
-            try:
-                answer = input(
-                    f"Currently {current}. Change to {other}? [y/N/q to quit] "
-                ).strip().lower()
-            except (EOFError, KeyboardInterrupt):
-                print("\nStopped.")
-                return
-            if answer == "q":
-                print("Stopped.")
-                return
-            if answer in ("y", "yes"):
+            question, action = command(service, event, cal_id, label, ctx)
+            if question is None:
+                print(f"  (skipped: {action})")
+            else:
                 try:
-                    updated = set_busy_free(service, cal_id, event, other)
-                    print(f"  -> Updated: now {busy_label(updated)}")
-                except HttpError as err:
-                    print(f"  -> Could not update this event: {err}")
+                    answer = input(f"{question} [y/N/q to quit] ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    print("\nStopped.")
+                    return
+                if answer == "q":
+                    print("Stopped.")
+                    return
+                if answer in ("y", "yes"):
+                    try:
+                        print(f"  -> {action()}")
+                    except HttpError as err:
+                        print(f"  -> Could not update this event: {err}")
         print("-" * 40)
 
 
@@ -259,6 +405,7 @@ def format_event(event, calendar_label=None):
         f"Start:    {event['start'].get('dateTime', event['start'].get('date'))}",
         f"End:      {event['end'].get('dateTime', event['end'].get('date'))}",
         f"Show as:  {busy_label(event)}",
+        f"Color:    {color_label(event)}",
     ]
     if calendar_label:
         lines.append(f"Calendar: {calendar_label}")
@@ -274,15 +421,22 @@ def main():
     parser = argparse.ArgumentParser(
         description="Print Google Calendar events matching a title."
     )
-    parser.add_argument("title", nargs="?", help="Event title to search for")
+    parser.add_argument("command", choices=sorted(COMMANDS) + ["list-calendars"],
+                        help="What to do with each matching event "
+                             "(or list-calendars to just show your calendars)")
+    parser.add_argument("title", nargs="?",
+                        help="Event title to search for (not needed for list-calendars)")
+    parser.add_argument("--to",
+                        help="Destination calendar (ID or name) for the move command")
+    parser.add_argument("--color",
+                        help="Color name for the color command: "
+                             + ", ".join(EVENT_COLORS) + ", or default")
     parser.add_argument("--exact", action="store_true",
                         help="Require an exact (case-insensitive) title match")
     parser.add_argument("--calendar", default="primary",
                         help="Calendar ID (default: primary)")
     parser.add_argument("--all-calendars", action="store_true",
                         help="Search every calendar the account can see")
-    parser.add_argument("--list-calendars", action="store_true",
-                        help="List visible calendars and exit")
     parser.add_argument("--days-back", type=int, default=0,
                         help="Days in the past to search (default: 0, i.e. from now)")
     parser.add_argument("--days-ahead", type=int, default=365,
@@ -292,13 +446,28 @@ def main():
     args = parser.parse_args()
     DEBUG = args.debug
 
-    if not args.title and not args.list_calendars:
-        parser.error("a title is required (or use --list-calendars)")
+    if args.command != "list-calendars" and not args.title:
+        parser.error(f"a title is required for the {args.command} command")
+    if args.to and args.command != "move":
+        parser.error("--to only applies to the move command")
+    if args.color and args.command != "color":
+        parser.error("--color only applies to the color command")
+
+    ctx = {}
+    if args.command == "color":
+        if not args.color:
+            parser.error("the color command requires --color "
+                         f"({', '.join(EVENT_COLORS)}, or default)")
+        resolved = resolve_color(args.color)
+        if not resolved:
+            parser.error(f"unknown color {args.color!r}. Valid colors: "
+                         f"{', '.join(EVENT_COLORS)}, default")
+        ctx["color"] = resolved
 
     try:
         service = get_service()
 
-        if args.list_calendars:
+        if args.command == "list-calendars":
             print_calendars(list_calendars(service))
             return
 
@@ -322,11 +491,11 @@ def main():
                 info = service.calendars().get(calendarId=args.calendar).execute()
                 dbg(f"Resolved calendar {args.calendar!r} -> id={info['id']!r}, "
                     f"summary={info.get('summary')!r}, tz={info.get('timeZone')}")
-                targets = [(args.calendar, info.get("summary", args.calendar))]
+                targets = [(info["id"], info.get("summary", args.calendar))]
             except HttpError as err:
                 sys.exit(
                     f"Can't access calendar {args.calendar!r}: {err}\n"
-                    "Run with --list-calendars to see valid IDs."
+                    "Run the list-calendars command to see valid IDs."
                 )
 
         results = []  # (event, calendar_id, calendar_label)
@@ -355,7 +524,17 @@ def main():
         return
 
     print(f'Found {len(results)} event(s) matching "{args.title}":\n')
-    review_events(service, results, args.all_calendars)
+
+    if args.command == "move":
+        ctx["destination"] = choose_destination(all_cals, args.to)
+        dbg(f"Move destination: {ctx['destination']}")
+        print()
+
+    try:
+        review_events(service, results, args.all_calendars,
+                      COMMANDS[args.command], ctx)
+    except HttpError as err:
+        sys.exit(f"Google Calendar API error: {err}")
 
 
 if __name__ == "__main__":
