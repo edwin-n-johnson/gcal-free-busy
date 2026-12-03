@@ -4,6 +4,8 @@ Search your Google Calendar for events whose title matches a given string,
 then step through each match and apply a command to it, asking you first:
 
   free-busy        show the event's Busy/Free flag and offer to flip it
+                   (free-busy and color also offer to apply a change to the
+                   whole series, or just later occurrences, of a recurring event)
   move             offer to move the event to a different calendar
   color            offer to change the event's color (e.g. Blueberry, Flamingo)
   list-calendars   just list the calendars you can see (takes no title)
@@ -258,15 +260,109 @@ def resolve_color(name):
     return None
 
 
-def set_busy_free(service, calendar_id, event, new_label):
-    """Patch the event's transparency and return the updated event."""
-    new_value = "transparent" if new_label == "Free" else "opaque"
-    dbg(f"Patching event {event['id']} on {calendar_id!r}: transparency={new_value}")
-    return service.events().patch(
-        calendarId=calendar_id,
-        eventId=event["id"],
-        body={"transparency": new_value},
+def start_key(event):
+    """Comparable start time for an event (timed events are tz-aware, all-day are naive)."""
+    start = event["start"]
+    if "dateTime" in start:
+        return dt.datetime.fromisoformat(start["dateTime"].replace("Z", "+00:00"))
+    return dt.datetime.combine(dt.date.fromisoformat(start["date"]), dt.time.min)
+
+
+def later_instances(service, cal_id, event, time_max):
+    """Instances of this event's recurring series that start after it, up to time_max."""
+    this_start = start_key(event)
+    start = event["start"]
+    if "dateTime" in start:
+        time_min = start["dateTime"]
+    else:  # all-day: back up a day so timezone offsets can't exclude anything
+        day = dt.date.fromisoformat(start["date"]) - dt.timedelta(days=1)
+        time_min = f"{day.isoformat()}T00:00:00Z"
+
+    found, page_token = [], None
+    while True:
+        resp = service.events().instances(
+            calendarId=cal_id,
+            eventId=event["recurringEventId"],
+            timeMin=time_min,
+            timeMax=time_max,
+            maxResults=250,
+            pageToken=page_token,
+        ).execute()
+        for inst in resp.get("items", []):
+            if inst.get("status") != "cancelled" and start_key(inst) > this_start:
+                found.append(inst)
+        page_token = resp.get("nextPageToken")
+        if not page_token:
+            return found
+
+
+def ask_series_scope():
+    """Ask how far to apply a change to a recurring event: 'this', 'all' or 'following'."""
+    print("  This event is part of a recurring series.")
+    print("    [t] this occurrence only (default)")
+    print("    [a] the entire series, in one request (includes past occurrences)")
+    print("    [f] this and later occurrences only, updated one by one")
+    try:
+        answer = input("  Apply to which? [T/a/f] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return "this"
+    return {"a": "all", "f": "following"}.get(answer, "this")
+
+
+def patch_event_and_series(service, cal_id, event, body, ctx):
+    """
+    Patch this event. If it is part of a recurring series, ask whether to apply
+    the same change to the entire series (one request on the series' parent
+    event) or to just the later occurrences (patched one by one).
+    Returns (updated_event, note) where note is text to append to the result line.
+    """
+    dbg(f"Patching event {event['id']} on {cal_id!r}: {body}")
+    updated = service.events().patch(
+        calendarId=cal_id, eventId=event["id"], body=body
     ).execute()
+
+    if not event.get("recurringEventId"):
+        return updated, ""
+
+    scope = ask_series_scope()
+
+    if scope == "all":
+        series_id = event["recurringEventId"]
+        try:
+            dbg(f"Patching entire series {series_id} on {cal_id!r}: {body}")
+            service.events().patch(
+                calendarId=cal_id, eventId=series_id, body=body
+            ).execute()
+        except HttpError as err:
+            print(f"  Could not update the whole series: {err}")
+            return updated, " (this occurrence only; series update failed)"
+        ctx.setdefault("handled_series", set()).add((cal_id, series_id))
+        return updated, " (entire series updated)"
+
+    if scope == "following":
+        later = later_instances(service, cal_id, event, ctx["time_max"])
+        dbg(f"Series {event['recurringEventId']}: {len(later)} later occurrence(s) in window")
+        if not later:
+            return updated, " (no later occurrences in the search window)"
+        done = failed = 0
+        for n, inst in enumerate(later, 1):
+            print(f"  Updating later occurrences... {n}/{len(later)}", end="\r", flush=True)
+            try:
+                service.events().patch(
+                    calendarId=cal_id, eventId=inst["id"], body=body
+                ).execute()
+                ctx.setdefault("handled_ids", set()).add(inst["id"])
+                done += 1
+            except HttpError as err:
+                failed += 1
+                dbg(f"Failed to patch {inst['id']}: {err}")
+        print(" " * 60, end="\r")
+        note = f" (also updated {done} later occurrence{'s' if done != 1 else ''}"
+        note += f"; {failed} failed)" if failed else ")"
+        return updated, note
+
+    return updated, " (this occurrence only)"
 
 
 def cmd_free_busy(service, event, cal_id, label, ctx):
@@ -275,8 +371,9 @@ def cmd_free_busy(service, event, cal_id, label, ctx):
     other = "Free" if current == "Busy" else "Busy"
 
     def apply():
-        updated = set_busy_free(service, cal_id, event, other)
-        return f"Updated: now {busy_label(updated)}"
+        body = {"transparency": "transparent" if other == "Free" else "opaque"}
+        updated, note = patch_event_and_series(service, cal_id, event, body, ctx)
+        return f"Updated: now {busy_label(updated)}{note}"
 
     return f"Currently {current}. Change to {other}?", apply
 
@@ -314,12 +411,11 @@ def cmd_color(service, event, cal_id, label, ctx):
         return None, f"already {target_name}"
 
     def apply():
-        dbg(f"Patching event {event['id']} on {cal_id!r}: colorId={target_id}")
         # colorId=None sends JSON null, which clears the color back to default.
-        updated = service.events().patch(
-            calendarId=cal_id, eventId=event["id"], body={"colorId": target_id}
-        ).execute()
-        return f"Updated: now {color_label(updated)}"
+        updated, note = patch_event_and_series(
+            service, cal_id, event, {"colorId": target_id}, ctx
+        )
+        return f"Updated: now {color_label(updated)}{note}"
 
     return f"Currently {color_label(event)}. Change to {target_name}?", apply
 
@@ -375,6 +471,14 @@ def review_events(service, results, show_calendar, command, ctx):
         print("(stdin is not interactive; showing events without prompting.)\n")
 
     for i, (event, cal_id, label) in enumerate(results, 1):
+        if (event["id"] in ctx.get("handled_ids", ())
+                or (cal_id, event.get("recurringEventId"))
+                in ctx.get("handled_series", ())):
+            print(f"[{i}/{len(results)}] {event.get('summary', '(no title)')} "
+                  f"({event_start(event)}): already updated with an earlier "
+                  "recurring change; skipping")
+            print("-" * 40)
+            continue
         print(f"[{i}/{len(results)}]")
         print(format_event(event, label if show_calendar else None))
 
@@ -475,6 +579,7 @@ def main():
         time_min = (now - dt.timedelta(days=args.days_back)).isoformat()
         time_max = (now + dt.timedelta(days=args.days_ahead)).isoformat()
         needle = normalize(args.title)
+        ctx["time_max"] = time_max
 
         dbg(f"Query: {args.title!r} -> normalized {needle!r}; exact={args.exact}")
         dbg(f"Time window: {time_min}  ->  {time_max}")
