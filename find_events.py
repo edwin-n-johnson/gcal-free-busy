@@ -8,6 +8,7 @@ then step through each match and apply a command to it, asking you first:
                    whole series, or just later occurrences, of a recurring event)
   move             offer to move the event to a different calendar
   color            offer to change the event's color (e.g. Blueberry, Flamingo)
+  delete           offer to delete the event (recurring: this one, later ones, or all)
   list-calendars   just list the calendars you can see (takes no title)
 
 Setup:
@@ -28,6 +29,8 @@ Usage:  python find_events.py COMMAND TITLE [options]
   python find_events.py move "standup"              # pick the destination from a list
   python find_events.py color "standup" --color Blueberry
   python find_events.py color "standup" --color default   # back to the calendar's color
+  python find_events.py delete "old meeting"
+  python find_events.py delete "old meeting" --notify   # email attendees the cancellation
   python find_events.py free-busy "dentist" --days-back 30 --days-ahead 90
   python find_events.py free-busy "review" --calendar work@example.com
   python find_events.py free-busy "standup" --all-calendars
@@ -310,6 +313,31 @@ def ask_series_scope():
     return {"a": "all", "f": "following"}.get(answer, "this")
 
 
+def apply_to_later(service, cal_id, event, ctx, action):
+    """
+    Run action(event_id) on every later occurrence of this event's series (within
+    the search window), one by one. Returns a note to append to the result line.
+    """
+    later = later_instances(service, cal_id, event, ctx["time_max"])
+    dbg(f"Series {event['recurringEventId']}: {len(later)} later occurrence(s) in window")
+    if not later:
+        return " (no later occurrences in the search window)"
+    done = failed = 0
+    for n, inst in enumerate(later, 1):
+        print(f"  Processing later occurrences... {n}/{len(later)}", end="\r", flush=True)
+        try:
+            action(inst["id"])
+            ctx.setdefault("handled_ids", set()).add(inst["id"])
+            done += 1
+        except HttpError as err:
+            failed += 1
+            dbg(f"Failed on {inst['id']}: {err}")
+    print(" " * 60, end="\r")
+    note = f" (also handled {done} later occurrence{'s' if done != 1 else ''}"
+    note += f"; {failed} failed)" if failed else ")"
+    return note
+
+
 def patch_event_and_series(service, cal_id, event, body, ctx):
     """
     Patch this event. If it is part of a recurring series, ask whether to apply
@@ -341,25 +369,12 @@ def patch_event_and_series(service, cal_id, event, body, ctx):
         return updated, " (entire series updated)"
 
     if scope == "following":
-        later = later_instances(service, cal_id, event, ctx["time_max"])
-        dbg(f"Series {event['recurringEventId']}: {len(later)} later occurrence(s) in window")
-        if not later:
-            return updated, " (no later occurrences in the search window)"
-        done = failed = 0
-        for n, inst in enumerate(later, 1):
-            print(f"  Updating later occurrences... {n}/{len(later)}", end="\r", flush=True)
-            try:
-                service.events().patch(
-                    calendarId=cal_id, eventId=inst["id"], body=body
-                ).execute()
-                ctx.setdefault("handled_ids", set()).add(inst["id"])
-                done += 1
-            except HttpError as err:
-                failed += 1
-                dbg(f"Failed to patch {inst['id']}: {err}")
-        print(" " * 60, end="\r")
-        note = f" (also updated {done} later occurrence{'s' if done != 1 else ''}"
-        note += f"; {failed} failed)" if failed else ")"
+        note = apply_to_later(
+            service, cal_id, event, ctx,
+            lambda event_id: service.events().patch(
+                calendarId=cal_id, eventId=event_id, body=body
+            ).execute(),
+        )
         return updated, note
 
     return updated, " (this occurrence only)"
@@ -420,7 +435,50 @@ def cmd_color(service, event, cal_id, label, ctx):
     return f"Currently {color_label(event)}. Change to {target_name}?", apply
 
 
-COMMANDS = {"free-busy": cmd_free_busy, "move": cmd_move, "color": cmd_color}
+def cmd_delete(service, event, cal_id, label, ctx):
+    """Command: delete the event (for recurring events: this, later, or the whole series)."""
+    recurring = bool(event.get("recurringEventId"))
+    send_updates = "all" if ctx.get("notify") else "none"
+
+    def delete(event_id):
+        dbg(f"Deleting {event_id} on {cal_id!r} (sendUpdates={send_updates})")
+        service.events().delete(
+            calendarId=cal_id, eventId=event_id, sendUpdates=send_updates
+        ).execute()
+
+    def apply():
+        if not recurring:
+            delete(event["id"])
+            return "Deleted"
+
+        scope = ask_series_scope()
+        if scope == "all":
+            try:
+                if input("  Delete the ENTIRE series, including past occurrences? "
+                         "[y/N] ").strip().lower() not in ("y", "yes"):
+                    return "Cancelled; nothing deleted"
+            except (EOFError, KeyboardInterrupt):
+                return "Cancelled; nothing deleted"
+            series_id = event["recurringEventId"]
+            delete(series_id)
+            ctx.setdefault("handled_series", set()).add((cal_id, series_id))
+            return "Deleted the entire series"
+
+        delete(event["id"])
+        if scope == "following":
+            return "Deleted" + apply_to_later(service, cal_id, event, ctx, delete)
+        return "Deleted this occurrence only"
+
+    note = " (recurring instance)" if recurring else ""
+    return f"DELETE this event?{note}", apply
+
+
+COMMANDS = {
+    "free-busy": cmd_free_busy,
+    "move": cmd_move,
+    "color": cmd_color,
+    "delete": cmd_delete,
+}
 
 
 def choose_destination(calendars, to_arg):
@@ -475,8 +533,8 @@ def review_events(service, results, show_calendar, command, ctx):
                 or (cal_id, event.get("recurringEventId"))
                 in ctx.get("handled_series", ())):
             print(f"[{i}/{len(results)}] {event.get('summary', '(no title)')} "
-                  f"({event_start(event)}): already updated with an earlier "
-                  "recurring change; skipping")
+                  f"({event_start(event)}): already handled by an earlier "
+                  "recurring-series choice; skipping")
             print("-" * 40)
             continue
         print(f"[{i}/{len(results)}]")
@@ -535,6 +593,8 @@ def main():
     parser.add_argument("--color",
                         help="Color name for the color command: "
                              + ", ".join(EVENT_COLORS) + ", or default")
+    parser.add_argument("--notify", action="store_true",
+                        help="With delete: email attendees about the cancellation")
     parser.add_argument("--exact", action="store_true",
                         help="Require an exact (case-insensitive) title match")
     parser.add_argument("--calendar", default="primary",
@@ -554,10 +614,12 @@ def main():
         parser.error(f"a title is required for the {args.command} command")
     if args.to and args.command != "move":
         parser.error("--to only applies to the move command")
+    if args.notify and args.command != "delete":
+        parser.error("--notify only applies to the delete command")
     if args.color and args.command != "color":
         parser.error("--color only applies to the color command")
 
-    ctx = {}
+    ctx = {"notify": args.notify}
     if args.command == "color":
         if not args.color:
             parser.error("the color command requires --color "
